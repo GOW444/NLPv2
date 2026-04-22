@@ -42,7 +42,7 @@
                              │
                 ┌────────────▼────────────┐
                 │   TEXT CLASSIFIER       │  ← built from scratch
-                │  (Sentence complexity   │     BiLSTM or TextCNN
+                │  (Sentence complexity   │     BiLSTM
                 │   + medical jargon      │
                 │   detection)            │
                 └────────────┬────────────┘
@@ -50,8 +50,8 @@
           │                  │                  │
     ┌─────▼──────┐   ┌───────▼──────┐   ┌──────▼──────┐
     │ SIMPLE     │   │ PARAPHRASER  │   │ SUMMARIZER  │
-    │ (pass-thru)│   │ (Seq2Seq     │   │ (Extractive │
-    │            │   │ with Attn.)  │   │ + Abstractive│
+    │ (pass-thru)│   │ (Transformer │   │ (Extractive │
+    │            │   │  Enc-Dec)    │   │ + Abstractive│
     └─────┬──────┘   └───────┬──────┘   └──────┬──────┘
           └──────────────────┼──────────────────┘
                              │
@@ -283,170 +283,347 @@ def label_complexity(sentence):
 
 ## 5. Model Architecture
 
-### 5.1 Seq2Seq with Attention (Core Paraphraser)
+### 5.1 Transformer Encoder-Decoder (Core Paraphraser)
 
-This is the **heart** of the project. Built entirely from scratch using PyTorch.
+This is the **heart** of the project. A full Transformer encoder-decoder built entirely from scratch in PyTorch — no `nn.Transformer`, no HuggingFace. Every sub-layer is hand-coded so the architecture is fully transparent and auditable for your course.
 
-#### Encoder
+The overall data flow is:
 
-```python
-class Encoder(nn.Module):
-    def __init__(self, vocab_size, embed_dim, hidden_dim,
-                 pretrained_embeddings=None, n_layers=2, dropout=0.3):
-        super().__init__()
-        self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
-        if pretrained_embeddings is not None:
-            self.embedding.weight = nn.Parameter(pretrained_embeddings)
+```
+src tokens → Embedding + Positional Encoding
+           → N × TransformerEncoderLayer   (self-attention + FFN)
+           → encoder memory [B, S, d_model]
 
-        self.rnn = nn.LSTM(embed_dim, hidden_dim, n_layers,
-                           batch_first=True, bidirectional=True,
-                           dropout=dropout)
-        # Project bidirectional hidden to decoder hidden size
-        self.fc_h = nn.Linear(hidden_dim * 2, hidden_dim)
-        self.fc_c = nn.Linear(hidden_dim * 2, hidden_dim)
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self, src, src_lengths):
-        embedded = self.dropout(self.embedding(src))
-        packed = nn.utils.rnn.pack_padded_sequence(
-            embedded, src_lengths.cpu(), batch_first=True, enforce_sorted=False)
-        outputs, (hidden, cell) = self.rnn(packed)
-        outputs, _ = nn.utils.rnn.pad_packed_sequence(outputs, batch_first=True)
-        # outputs: [B, T, hidden*2]
-        # Merge bidirectional: take last layer forward + backward
-        hidden = torch.cat([hidden[-2], hidden[-1]], dim=1)
-        cell   = torch.cat([cell[-2],   cell[-1]],   dim=1)
-        hidden = torch.tanh(self.fc_h(hidden))
-        cell   = torch.tanh(self.fc_c(cell))
-        return outputs, hidden, cell
+tgt tokens → Embedding + Positional Encoding
+           → N × TransformerDecoderLayer   (masked self-attn + cross-attn + FFN)
+           → Linear projection → vocab logits
 ```
 
-#### Bahdanau (Additive) Attention
+---
+
+#### Positional Encoding
+
+Transformers have no recurrence, so position information must be injected explicitly using sinusoidal encodings (Vaswani et al., 2017).
 
 ```python
-class BahdanauAttention(nn.Module):
-    def __init__(self, enc_hidden_dim, dec_hidden_dim):
-        super().__init__()
-        # enc outputs are bidirectional → enc_hidden_dim * 2
-        self.W_enc = nn.Linear(enc_hidden_dim * 2, dec_hidden_dim, bias=False)
-        self.W_dec = nn.Linear(dec_hidden_dim,     dec_hidden_dim, bias=False)
-        self.v     = nn.Linear(dec_hidden_dim,     1,              bias=False)
+import torch
+import torch.nn as nn
+import math
 
-    def forward(self, dec_hidden, enc_outputs, mask=None):
-        # dec_hidden: [B, dec_hidden]
-        # enc_outputs: [B, T, enc_hidden*2]
-        T = enc_outputs.size(1)
-        dec_hidden = dec_hidden.unsqueeze(1).repeat(1, T, 1)  # [B, T, dec_hidden]
-        energy = torch.tanh(self.W_enc(enc_outputs) + self.W_dec(dec_hidden))
-        scores = self.v(energy).squeeze(-1)  # [B, T]
+class PositionalEncoding(nn.Module):
+    """
+    Adds sinusoidal position signals to token embeddings.
+    PE(pos, 2i)   = sin(pos / 10000^(2i/d_model))
+    PE(pos, 2i+1) = cos(pos / 10000^(2i/d_model))
+    """
+    def __init__(self, d_model, max_len=512, dropout=0.1):
+        super().__init__()
+        self.dropout = nn.Dropout(dropout)
+
+        pe = torch.zeros(max_len, d_model)           # [max_len, d_model]
+        pos = torch.arange(0, max_len).unsqueeze(1)  # [max_len, 1]
+        div = torch.exp(
+            torch.arange(0, d_model, 2).float()
+            * (-math.log(10000.0) / d_model)
+        )                                            # [d_model/2]
+        pe[:, 0::2] = torch.sin(pos * div)
+        pe[:, 1::2] = torch.cos(pos * div)
+        pe = pe.unsqueeze(0)                         # [1, max_len, d_model]
+        self.register_buffer('pe', pe)               # not a parameter
+
+    def forward(self, x):
+        # x: [B, T, d_model]
+        x = x + self.pe[:, :x.size(1)]
+        return self.dropout(x)
+```
+
+---
+
+#### Multi-Head Scaled Dot-Product Attention
+
+The core attention primitive, used in all three attention operations inside the Transformer (encoder self-attention, decoder masked self-attention, cross-attention).
+
+```python
+class MultiHeadAttention(nn.Module):
+    """
+    Splits d_model into h heads, computes scaled dot-product attention
+    per head, then concatenates and projects back.
+    """
+    def __init__(self, d_model, n_heads, dropout=0.1):
+        super().__init__()
+        assert d_model % n_heads == 0, "d_model must be divisible by n_heads"
+        self.d_model  = d_model
+        self.n_heads  = n_heads
+        self.d_k      = d_model // n_heads   # dimension per head
+
+        self.W_q = nn.Linear(d_model, d_model, bias=False)
+        self.W_k = nn.Linear(d_model, d_model, bias=False)
+        self.W_v = nn.Linear(d_model, d_model, bias=False)
+        self.W_o = nn.Linear(d_model, d_model, bias=False)
+        self.dropout = nn.Dropout(dropout)
+
+    def _split_heads(self, x):
+        # x: [B, T, d_model] → [B, h, T, d_k]
+        B, T, _ = x.shape
+        return x.view(B, T, self.n_heads, self.d_k).transpose(1, 2)
+
+    def _merge_heads(self, x):
+        # x: [B, h, T, d_k] → [B, T, d_model]
+        B, _, T, _ = x.shape
+        return x.transpose(1, 2).contiguous().view(B, T, self.d_model)
+
+    def forward(self, query, key, value, mask=None):
+        """
+        query, key, value: [B, T, d_model]
+        mask: [B, 1, 1, T_k] (src padding) or [B, 1, T_q, T_k] (causal)
+        """
+        Q = self._split_heads(self.W_q(query))  # [B, h, T_q, d_k]
+        K = self._split_heads(self.W_k(key))    # [B, h, T_k, d_k]
+        V = self._split_heads(self.W_v(value))  # [B, h, T_k, d_k]
+
+        # Scaled dot-product attention
+        scores = torch.matmul(Q, K.transpose(-2, -1)) / math.sqrt(self.d_k)
         if mask is not None:
             scores = scores.masked_fill(mask == 0, -1e9)
-        weights = torch.softmax(scores, dim=-1)  # [B, T]
-        context = torch.bmm(weights.unsqueeze(1), enc_outputs).squeeze(1)  # [B, enc_hidden*2]
-        return context, weights
+        attn_weights = torch.softmax(scores, dim=-1)  # [B, h, T_q, T_k]
+        attn_weights = self.dropout(attn_weights)
+
+        context = torch.matmul(attn_weights, V)       # [B, h, T_q, d_k]
+        out = self.W_o(self._merge_heads(context))    # [B, T_q, d_model]
+        return out, attn_weights
 ```
 
-#### Decoder
+---
+
+#### Position-wise Feed-Forward Network
+
+Applied independently to each position after each attention sub-layer.
 
 ```python
-class Decoder(nn.Module):
-    def __init__(self, vocab_size, embed_dim, hidden_dim,
-                 enc_hidden_dim, attention, dropout=0.3):
+class PositionwiseFFN(nn.Module):
+    """
+    FFN(x) = max(0, x W_1 + b_1) W_2 + b_2
+    Inner dimension d_ff is typically 4 × d_model.
+    """
+    def __init__(self, d_model, d_ff, dropout=0.1):
         super().__init__()
-        self.attention = attention
-        self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
-        # Input: embedded token + context vector
-        self.rnn = nn.LSTM(embed_dim + enc_hidden_dim * 2, hidden_dim,
-                           batch_first=True)
-        self.fc_out = nn.Linear(hidden_dim + enc_hidden_dim * 2 + embed_dim,
-                                vocab_size)
+        self.fc1     = nn.Linear(d_model, d_ff)
+        self.fc2     = nn.Linear(d_ff, d_model)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, tgt_token, hidden, cell, enc_outputs, mask=None):
-        # tgt_token: [B]
-        embedded = self.dropout(self.embedding(tgt_token.unsqueeze(1)))  # [B,1,E]
-        context, attn_weights = self.attention(hidden, enc_outputs, mask)
-        context = context.unsqueeze(1)                         # [B,1,enc*2]
-        rnn_input = torch.cat([embedded, context], dim=-1)    # [B,1,E+enc*2]
-        output, (hidden, cell) = self.rnn(rnn_input, (hidden.unsqueeze(0),
-                                                       cell.unsqueeze(0)))
-        hidden = hidden.squeeze(0)
-        cell   = cell.squeeze(0)
-        # Concat output, context, embedding for prediction (Luong-style)
-        pred = self.fc_out(torch.cat([output.squeeze(1), context.squeeze(1),
-                                       embedded.squeeze(1)], dim=-1))
-        return pred, hidden, cell, attn_weights
+    def forward(self, x):
+        return self.fc2(self.dropout(torch.relu(self.fc1(x))))
 ```
 
-#### Seq2Seq Wrapper
+---
+
+#### Encoder Layer & Encoder Stack
+
+Each encoder layer applies self-attention → residual + LayerNorm → FFN → residual + LayerNorm.
 
 ```python
-class Seq2Seq(nn.Module):
-    def __init__(self, encoder, decoder, src_pad_idx, device):
+class TransformerEncoderLayer(nn.Module):
+    def __init__(self, d_model, n_heads, d_ff, dropout=0.1):
         super().__init__()
-        self.encoder = encoder
-        self.decoder = decoder
+        self.self_attn = MultiHeadAttention(d_model, n_heads, dropout)
+        self.ffn       = PositionwiseFFN(d_model, d_ff, dropout)
+        self.norm1     = nn.LayerNorm(d_model)
+        self.norm2     = nn.LayerNorm(d_model)
+        self.dropout   = nn.Dropout(dropout)
+
+    def forward(self, x, src_mask=None):
+        # Self-attention sub-layer (Pre-LN variant for training stability)
+        attn_out, _ = self.self_attn(x, x, x, src_mask)
+        x = self.norm1(x + self.dropout(attn_out))
+        # FFN sub-layer
+        x = self.norm2(x + self.dropout(self.ffn(x)))
+        return x
+
+
+class TransformerEncoder(nn.Module):
+    def __init__(self, vocab_size, d_model, n_heads, d_ff, n_layers,
+                 max_len=512, dropout=0.1, pretrained_embeddings=None):
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, d_model, padding_idx=0)
+        if pretrained_embeddings is not None:
+            # GloVe dim may differ from d_model — project if needed
+            glove_dim = pretrained_embeddings.size(1)
+            if glove_dim != d_model:
+                self.emb_proj = nn.Linear(glove_dim, d_model, bias=False)
+                tmp_emb = nn.Embedding(vocab_size, glove_dim, padding_idx=0)
+                tmp_emb.weight = nn.Parameter(pretrained_embeddings)
+                self.embedding = tmp_emb
+            else:
+                self.emb_proj = nn.Identity()
+                self.embedding.weight = nn.Parameter(pretrained_embeddings)
+        else:
+            self.emb_proj = nn.Identity()
+
+        self.pos_enc = PositionalEncoding(d_model, max_len, dropout)
+        self.layers  = nn.ModuleList(
+            [TransformerEncoderLayer(d_model, n_heads, d_ff, dropout)
+             for _ in range(n_layers)]
+        )
+        self.norm    = nn.LayerNorm(d_model)
+        self.scale   = math.sqrt(d_model)
+
+    def make_src_mask(self, src, pad_idx=0):
+        # [B, 1, 1, S] — 0 where padded, 1 elsewhere
+        return (src != pad_idx).unsqueeze(1).unsqueeze(2)
+
+    def forward(self, src, pad_idx=0):
+        mask = self.make_src_mask(src, pad_idx)
+        x = self.emb_proj(self.embedding(src)) * self.scale
+        x = self.pos_enc(x)
+        for layer in self.layers:
+            x = layer(x, mask)
+        return self.norm(x), mask   # memory + src_mask for decoder
+```
+
+---
+
+#### Decoder Layer & Decoder Stack
+
+Each decoder layer has three sub-layers: **masked** self-attention (causal), **cross-attention** over encoder memory, and FFN.
+
+```python
+class TransformerDecoderLayer(nn.Module):
+    def __init__(self, d_model, n_heads, d_ff, dropout=0.1):
+        super().__init__()
+        self.self_attn  = MultiHeadAttention(d_model, n_heads, dropout)
+        self.cross_attn = MultiHeadAttention(d_model, n_heads, dropout)
+        self.ffn        = PositionwiseFFN(d_model, d_ff, dropout)
+        self.norm1      = nn.LayerNorm(d_model)
+        self.norm2      = nn.LayerNorm(d_model)
+        self.norm3      = nn.LayerNorm(d_model)
+        self.dropout    = nn.Dropout(dropout)
+
+    def forward(self, x, memory, tgt_mask, src_mask):
+        # 1) Masked self-attention (decoder tokens cannot attend to future)
+        sa_out, _  = self.self_attn(x, x, x, tgt_mask)
+        x = self.norm1(x + self.dropout(sa_out))
+        # 2) Cross-attention over encoder memory
+        ca_out, cross_weights = self.cross_attn(x, memory, memory, src_mask)
+        x = self.norm2(x + self.dropout(ca_out))
+        # 3) FFN
+        x = self.norm3(x + self.dropout(self.ffn(x)))
+        return x, cross_weights
+
+
+class TransformerDecoder(nn.Module):
+    def __init__(self, vocab_size, d_model, n_heads, d_ff, n_layers,
+                 max_len=512, dropout=0.1):
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, d_model, padding_idx=0)
+        self.pos_enc   = PositionalEncoding(d_model, max_len, dropout)
+        self.layers    = nn.ModuleList(
+            [TransformerDecoderLayer(d_model, n_heads, d_ff, dropout)
+             for _ in range(n_layers)]
+        )
+        self.norm      = nn.LayerNorm(d_model)
+        self.fc_out    = nn.Linear(d_model, vocab_size)
+        self.scale     = math.sqrt(d_model)
+
+    def make_tgt_mask(self, tgt, pad_idx=0):
+        """
+        Combines padding mask and causal (look-ahead) mask.
+        Shape: [B, 1, T_tgt, T_tgt] — 0 where masked.
+        """
+        T = tgt.size(1)
+        pad_mask   = (tgt != pad_idx).unsqueeze(1).unsqueeze(2)  # [B,1,1,T]
+        causal     = torch.tril(torch.ones(T, T, device=tgt.device)).bool()
+        causal     = causal.unsqueeze(0).unsqueeze(0)             # [1,1,T,T]
+        return pad_mask & causal
+
+    def forward(self, tgt, memory, src_mask):
+        tgt_mask = self.make_tgt_mask(tgt)
+        x = self.embedding(tgt) * self.scale
+        x = self.pos_enc(x)
+        cross_attn_maps = []
+        for layer in self.layers:
+            x, cw = layer(x, memory, tgt_mask, src_mask)
+            cross_attn_maps.append(cw)
+        x = self.norm(x)
+        return self.fc_out(x), cross_attn_maps  # [B, T, vocab], list of attn maps
+```
+
+---
+
+#### Full Transformer Seq2Seq Wrapper
+
+```python
+class TransformerSeq2Seq(nn.Module):
+    def __init__(self, encoder, decoder, src_pad_idx=0, tgt_pad_idx=0):
+        super().__init__()
+        self.encoder     = encoder
+        self.decoder     = decoder
         self.src_pad_idx = src_pad_idx
-        self.device = device
+        self.tgt_pad_idx = tgt_pad_idx
 
-    def make_mask(self, src):
-        return (src != self.src_pad_idx)  # [B, T]
-
-    def forward(self, src, src_lengths, tgt, teacher_forcing_ratio=0.5):
-        B, T_tgt = tgt.shape
-        vocab_size = self.decoder.fc_out.out_features
-        outputs = torch.zeros(B, T_tgt, vocab_size).to(self.device)
-
-        enc_outputs, hidden, cell = self.encoder(src, src_lengths)
-        mask = self.make_mask(src)
-        token = tgt[:, 0]  # <SOS>
-
-        for t in range(1, T_tgt):
-            pred, hidden, cell, _ = self.decoder(
-                token, hidden, cell, enc_outputs, mask)
-            outputs[:, t] = pred
-            # Teacher forcing
-            use_teacher = torch.rand(1).item() < teacher_forcing_ratio
-            token = tgt[:, t] if use_teacher else pred.argmax(dim=-1)
-
-        return outputs
+    def forward(self, src, tgt):
+        """
+        src: [B, S]   — source token ids (padded)
+        tgt: [B, T]   — target token ids including <SOS>, excluding <EOS>
+        Returns logits [B, T, vocab_size]
+        """
+        memory, src_mask = self.encoder(src, self.src_pad_idx)
+        logits, _        = self.decoder(tgt, memory, src_mask)
+        return logits
 
     @torch.no_grad()
-    def generate(self, src, src_lengths, vocab, max_len=128, beam_size=4):
-        """Beam search decoding."""
+    def generate(self, src, vocab, max_len=128, beam_size=4, device='cuda'):
+        """
+        Beam search decoding. Processes one example at a time (B=1).
+        No recurrent state to carry — the decoder re-runs on the full
+        generated prefix at each step (standard Transformer inference).
+        """
         self.eval()
-        enc_outputs, hidden, cell = self.encoder(src, src_lengths)
-        mask = self.make_mask(src)
         sos_idx = vocab.word2idx['<SOS>']
         eos_idx = vocab.word2idx['<EOS>']
 
-        # Beam: list of (score, token_sequence, hidden, cell)
-        beams = [(0.0, [sos_idx], hidden, cell)]
+        memory, src_mask = self.encoder(src, self.src_pad_idx)
+
+        # Each beam: (cumulative_log_prob, [token_ids])
+        beams     = [(0.0, [sos_idx])]
         completed = []
 
         for _ in range(max_len):
             candidates = []
-            for score, seq, h, c in beams:
+            for score, seq in beams:
                 if seq[-1] == eos_idx:
                     completed.append((score, seq))
                     continue
-                token = torch.tensor([seq[-1]]).to(self.device)
-                pred, h_new, c_new, _ = self.decoder(token, h, c, enc_outputs, mask)
-                log_probs = torch.log_softmax(pred, dim=-1).squeeze(0)
+                tgt_tensor = torch.tensor([seq], dtype=torch.long).to(device)
+                logits, _  = self.decoder(tgt_tensor, memory, src_mask)
+                # Take logits at last position only
+                log_probs  = torch.log_softmax(logits[:, -1, :], dim=-1).squeeze(0)
                 top_scores, top_tokens = log_probs.topk(beam_size)
                 for s, t in zip(top_scores.tolist(), top_tokens.tolist()):
-                    candidates.append((score + s, seq + [t], h_new, c_new))
+                    candidates.append((score + s, seq + [t]))
+
             if not candidates:
                 break
-            beams = sorted(candidates, key=lambda x: x[0], reverse=True)[:beam_size]
 
-        if completed:
-            best = max(completed, key=lambda x: x[0] / len(x[1]))
-        else:
-            best = max(beams, key=lambda x: x[0] / len(x[1]))
+            # Length-normalised beam ranking
+            beams = sorted(
+                candidates,
+                key=lambda x: x[0] / len(x[1]),
+                reverse=True
+            )[:beam_size]
 
+            # Early stop if all beams ended
+            if all(b[1][-1] == eos_idx for b in beams):
+                completed.extend(beams)
+                break
+
+        if not completed:
+            completed = beams
+
+        best = max(completed, key=lambda x: x[0] / max(len(x[1]), 1))
         return vocab.decode(best[1][1:])  # strip <SOS>
 ```
+
+---
 
 ### 5.2 Extractive Summarizer (From Scratch)
 
@@ -505,7 +682,7 @@ class TFIDFExtractor:
         return ' '.join(sentences[i] for i in top_indices)
 ```
 
-> **Extension:** Replace TF-IDF scores with sentence embeddings from your trained encoder (mean-pool the hidden states) for **neural extractive summarization** — this is a good experiment to mention in your report.
+> **Extension:** Replace TF-IDF scores with sentence embeddings from your trained Transformer encoder (mean-pool the final encoder output over token positions) for **neural extractive summarization** — this is a strong experiment to include in your report, and it requires no extra training.
 
 ---
 
@@ -519,7 +696,7 @@ from torch.utils.data import Dataset
 import torch.nn.functional as F
 
 class DischargeSummaryDataset(Dataset):
-    def __init__(self, data, vocab, max_src=300, max_tgt=128):
+    def __init__(self, data, vocab, max_src=256, max_tgt=128):
         self.data    = data
         self.vocab   = vocab
         self.max_src = max_src
@@ -534,12 +711,10 @@ class DischargeSummaryDataset(Dataset):
         task   = self.data[idx]['task']
 
         if task == 'Summarization':
-            # For summarization: source = full note, target = simplified answer
             src = self.vocab.encode(note, self.max_src)
         else:
-            # For paraphrasing: source = question sentence extracted, target = answer
+            # Paraphrasing: extract the quoted sentence from the question
             question = self.data[idx]['question']
-            # Extract the sentence to paraphrase from the question
             match = re.search(r"'(.+?)'", question)
             src_text = match.group(1) if match else note
             src = self.vocab.encode(src_text, self.max_src)
@@ -549,42 +724,50 @@ class DischargeSummaryDataset(Dataset):
         tgt = [sos] + self.vocab.encode(answer, self.max_tgt - 2) + [eos]
 
         return (torch.tensor(src, dtype=torch.long),
-                torch.tensor(tgt, dtype=torch.long),
-                len(src))
+                torch.tensor(tgt, dtype=torch.long))
 
 def collate_fn(batch):
-    srcs, tgts, lengths = zip(*batch)
+    """Pad src and tgt sequences to the longest in the batch."""
+    srcs, tgts = zip(*batch)
     max_src = max(s.size(0) for s in srcs)
     max_tgt = max(t.size(0) for t in tgts)
     src_padded = torch.stack([F.pad(s, (0, max_src - s.size(0))) for s in srcs])
     tgt_padded = torch.stack([F.pad(t, (0, max_tgt - t.size(0))) for t in tgts])
-    return src_padded, tgt_padded, torch.tensor(lengths)
+    return src_padded, tgt_padded
 ```
 
 ### 6.2 Training Loop
 
+The Transformer processes the entire target sequence in parallel during training (no step-by-step teacher forcing loop). The causal mask inside the decoder enforces left-to-right conditioning automatically.
+
 ```python
 import torch.optim as optim
 
-def train_epoch(model, dataloader, optimizer, criterion, clip=1.0,
-                teacher_forcing=0.5, device='cuda'):
+def train_epoch(model, dataloader, optimizer, criterion, clip=1.0, device='cuda'):
     model.train()
     total_loss = 0
-    for src, tgt, lengths in dataloader:
-        src, tgt, lengths = src.to(device), tgt.to(device), lengths
+    for src, tgt in dataloader:
+        src, tgt = src.to(device), tgt.to(device)
         optimizer.zero_grad()
-        output = model(src, lengths, tgt, teacher_forcing)
-        # output: [B, T, vocab] — skip first token (<SOS>)
-        output = output[:, 1:].reshape(-1, output.size(-1))
-        target = tgt[:, 1:].reshape(-1)
-        loss = criterion(output, target)
+
+        # Decoder input: all tokens except last (<EOS>)
+        # Decoder target: all tokens except first (<SOS>)
+        tgt_in  = tgt[:, :-1]   # [B, T-1]
+        tgt_out = tgt[:, 1:]    # [B, T-1]  ← what we predict
+
+        logits = model(src, tgt_in)          # [B, T-1, vocab]
+        logits = logits.reshape(-1, logits.size(-1))
+        target = tgt_out.reshape(-1)
+
+        loss = criterion(logits, target)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
         optimizer.step()
         total_loss += loss.item()
     return total_loss / len(dataloader)
 
-# Label smoothing loss — helps generalization
+
+# Label smoothing loss — significantly helps Transformer generalization
 class LabelSmoothingLoss(nn.Module):
     def __init__(self, vocab_size, pad_idx, smoothing=0.1):
         super().__init__()
@@ -608,44 +791,77 @@ class LabelSmoothingLoss(nn.Module):
 
 ```python
 CONFIG = {
-    # Model
-    'embed_dim':    100,      # match GloVe dimension
-    'hidden_dim':   256,
-    'enc_layers':   2,
-    'dropout':      0.3,
+    # Transformer model dimensions
+    'd_model':   256,     # embedding / hidden dimension throughout
+    'n_heads':   8,       # attention heads (d_model must be divisible by n_heads)
+    'd_ff':      1024,    # inner FFN dimension (typically 4 × d_model)
+    'n_layers':  4,       # encoder and decoder stack depth
+    'dropout':   0.1,
+
+    # Word embeddings
+    'glove_dim': 100,     # GloVe dimension; projected to d_model if different
+    'max_src_len': 256,
+    'max_tgt_len': 128,
 
     # Training
-    'batch_size':   64,
-    'epochs':       20,
-    'lr':           3e-4,
-    'clip':         1.0,
-    'teacher_forcing_start': 0.8,
-    'teacher_forcing_end':   0.3,   # anneal over epochs
+    'batch_size':     32,      # Transformers are memory-heavy; reduce if OOM
+    'epochs':         30,
+    'warmup_steps':   4000,    # for Noam scheduler (see 6.4)
+    'clip':           1.0,
     'label_smoothing': 0.1,
+    'min_word_freq':   2,
 
     # Decoding
-    'beam_size':    4,
-    'max_gen_len':  128,
-
-    # Data
-    'max_src_len':  300,
-    'max_tgt_len':  128,
-    'min_word_freq': 2,
+    'beam_size':   4,
+    'max_gen_len': 128,
 }
 ```
 
-### 6.4 Learning Rate Scheduling
+> **On d_model vs GloVe dim:** GloVe-100 gives `embed_dim=100` but you likely want `d_model=256` for model capacity. The encoder projects GloVe embeddings linearly from 100 → 256 via `emb_proj`. Alternatively, use GloVe-300 and set `d_model=300` to skip the projection.
+
+### 6.4 Learning Rate Scheduling — Noam (Warm-up + Inverse Square Root)
+
+The original Transformer paper uses the **Noam schedule**: LR increases linearly for `warmup_steps` then decays proportionally to `1/sqrt(step)`. This is important — Transformers trained with a flat LR often diverge early.
 
 ```python
-# Warm-up + cosine decay
-scheduler = optim.lr_scheduler.OneCycleLR(
-    optimizer,
-    max_lr=CONFIG['lr'],
-    steps_per_epoch=len(train_loader),
-    epochs=CONFIG['epochs'],
-    pct_start=0.1
+class NoamScheduler:
+    """
+    lr = d_model^(-0.5) * min(step^(-0.5), step * warmup^(-1.5))
+    Attach to any optimizer by calling .step() after each batch.
+    """
+    def __init__(self, optimizer, d_model, warmup_steps=4000, factor=1.0):
+        self.optimizer     = optimizer
+        self.d_model       = d_model
+        self.warmup_steps  = warmup_steps
+        self.factor        = factor
+        self._step         = 0
+        self._rate         = 0
+
+    def step(self):
+        self._step += 1
+        rate = self._compute_lr()
+        for p in self.optimizer.param_groups:
+            p['lr'] = rate
+        self._rate = rate
+        self.optimizer.step()
+
+    def _compute_lr(self):
+        s, w = self._step, self.warmup_steps
+        return self.factor * (self.d_model ** -0.5) * min(s ** -0.5, s * w ** -1.5)
+
+    def zero_grad(self):
+        self.optimizer.zero_grad()
+
+
+# Instantiation — use Adam with β1=0.9, β2=0.98, ε=1e-9 (original paper values)
+base_optimizer = torch.optim.Adam(
+    model.parameters(), lr=0, betas=(0.9, 0.98), eps=1e-9
 )
+scheduler = NoamScheduler(base_optimizer, d_model=CONFIG['d_model'],
+                          warmup_steps=CONFIG['warmup_steps'])
 ```
+
+Then in your training loop, replace `optimizer.zero_grad()` / `optimizer.step()` with `scheduler.zero_grad()` / `scheduler.step()`.
 
 ---
 
@@ -758,22 +974,20 @@ def evaluate_model(model, dataloader, vocab, device):
     fk_before, fk_after = [], []
 
     with torch.no_grad():
-        for src, tgt, lengths in dataloader:
+        for src, tgt in dataloader:
             src = src.to(device)
             for i in range(src.size(0)):
                 s = src[i:i+1]
-                l = lengths[i:i+1]
-                pred = model.generate(s, l, vocab, beam_size=4)
+                pred = model.generate(s, vocab, beam_size=4, device=device)
                 ref  = vocab.decode(tgt[i].tolist())
                 all_preds.append(pred)
                 all_refs.append(ref)
-                # Readability delta
                 fk_before.append(flesch_kincaid_grade(vocab.decode(src[i].tolist())))
                 fk_after.append(flesch_kincaid_grade(pred))
 
-    r1 = np.mean([rouge_n(p, r, 1)['f1'] for p, r in zip(all_preds, all_refs)])
-    r2 = np.mean([rouge_n(p, r, 2)['f1'] for p, r in zip(all_preds, all_refs)])
-    rl = np.mean([rouge_l(p, r)['f1']    for p, r in zip(all_preds, all_refs)])
+    r1  = np.mean([rouge_n(p, r, 1)['f1'] for p, r in zip(all_preds, all_refs)])
+    r2  = np.mean([rouge_n(p, r, 2)['f1'] for p, r in zip(all_preds, all_refs)])
+    rl  = np.mean([rouge_l(p, r)['f1']    for p, r in zip(all_preds, all_refs)])
     sem = evaluate_semantic(all_preds, all_refs)
 
     return {
@@ -794,27 +1008,31 @@ def evaluate_model(model, dataloader, vocab, device):
 ```
 discharge_simplifier/
 ├── data/
-│   ├── glove.6B.100d.txt          # GloVe embeddings
+│   ├── glove.6B.100d.txt          # GloVe embeddings (or glove.6B.300d.txt)
 │   └── processed/
 │       ├── train.pt
 │       ├── val.pt
 │       └── test.pt
 │
 ├── src/
-│   ├── vocab.py                   # Vocabulary + tokenizer
-│   ├── dataset.py                 # Dataset class + collate_fn
-│   ├── embeddings.py              # GloVe loader
+│   ├── vocab.py                   # Vocabulary + medical tokenizer
+│   ├── dataset.py                 # DischargeSummaryDataset + collate_fn
+│   ├── embeddings.py              # GloVe loader + embedding matrix builder
 │   ├── models/
-│   │   ├── encoder.py
-│   │   ├── attention.py
-│   │   ├── decoder.py
-│   │   ├── seq2seq.py
-│   │   ├── complexity_classifier.py
-│   │   └── tfidf_extractor.py
-│   ├── train.py                   # Training loop + scheduler
+│   │   ├── attention.py           # MultiHeadAttention (scaled dot-product)
+│   │   ├── positional_encoding.py # Sinusoidal PositionalEncoding
+│   │   ├── ffn.py                 # PositionwiseFFN
+│   │   ├── encoder.py             # TransformerEncoderLayer + TransformerEncoder
+│   │   ├── decoder.py             # TransformerDecoderLayer + TransformerDecoder
+│   │   ├── transformer.py         # TransformerSeq2Seq wrapper + beam search
+│   │   ├── complexity_classifier.py  # BiLSTM sentence classifier
+│   │   └── tfidf_extractor.py    # TF-IDF extractive summarizer
+│   ├── scheduler.py               # NoamScheduler (warm-up + inverse sqrt decay)
+│   ├── loss.py                    # LabelSmoothingLoss
+│   ├── train.py                   # Training loop
 │   ├── evaluate.py                # ROUGE + FK + BERTScore
-│   ├── generate.py                # Beam search + inference
-│   └── utils.py                  # Misc helpers
+│   ├── generate.py                # Inference pipeline (extract → simplify)
+│   └── utils.py                   # Sentence splitter, normalization, misc
 │
 ├── notebooks/
 │   ├── 01_data_exploration.ipynb
@@ -822,7 +1040,7 @@ discharge_simplifier/
 │   └── 03_evaluation_analysis.ipynb
 │
 ├── checkpoints/
-│   ├── best_model.pt
+│   ├── best_transformer.pt
 │   └── complexity_clf.pt
 │
 ├── results/
@@ -839,30 +1057,36 @@ discharge_simplifier/
 ### Phase 1 — Data & Vocab (Week 1)
 - [ ] Load and filter dataset (keep Paraphrasing + Summarization tasks)
 - [ ] Build custom `Vocabulary` class; tokenize all notes + answers
-- [ ] Load GloVe → build embedding matrix; check coverage
+- [ ] Load GloVe → build embedding matrix; verify coverage over medical vocab
 - [ ] Build `DischargeSummaryDataset` + `DataLoader` with `collate_fn`
-- [ ] Build TF-IDF extractor and test on 5–10 sample notes
+- [ ] Build TF-IDF extractor and sanity-test on 5–10 sample notes
 
 ### Phase 2 — Complexity Classifier (Week 1–2)
-- [ ] Auto-label sentences using Flesch-Kincaid grade threshold
+- [ ] Auto-label sentences using Flesch-Kincaid grade threshold (> 10 = complex)
 - [ ] Train `SentenceComplexityClassifier` (BiLSTM)
-- [ ] Evaluate on held-out set; aim for >80% accuracy
+- [ ] Evaluate on held-out set; aim for > 80% accuracy
 
-### Phase 3 — Seq2Seq Core (Week 2–3)
-- [ ] Implement `Encoder`, `BahdanauAttention`, `Decoder`, `Seq2Seq`
-- [ ] Train with teacher forcing annealing + label smoothing loss
-- [ ] Implement beam search decoding
-- [ ] Check outputs qualitatively on 10 samples
+### Phase 3 — Transformer Core (Week 2–3)
+- [ ] Implement `PositionalEncoding` and verify sinusoidal patterns visually
+- [ ] Implement `MultiHeadAttention` — unit-test output shapes for various (B, T, d_model)
+- [ ] Implement `PositionwiseFFN`, `TransformerEncoderLayer`, `TransformerDecoderLayer`
+- [ ] Assemble `TransformerEncoder`, `TransformerDecoder`, `TransformerSeq2Seq`
+- [ ] Wire in GloVe embedding matrix + linear projection if dims differ
+- [ ] Implement `NoamScheduler` and `LabelSmoothingLoss`
+- [ ] Run a smoke test: overfit on 100 examples to confirm the model can learn
+- [ ] Train on full filtered dataset; monitor train/val loss curves
+- [ ] Implement beam search decoding; check outputs qualitatively on 10 samples
 
 ### Phase 4 — Full Pipeline (Week 3)
-- [ ] Connect extractor → paraphraser into an end-to-end pipeline
-- [ ] For long notes: TF-IDF extract → Seq2Seq paraphrase each sentence
-- [ ] For short notes / single sentences: Seq2Seq directly
+- [ ] Connect TF-IDF extractor → Transformer paraphraser end-to-end
+- [ ] For long notes: extract key sentences → simplify each with Transformer
+- [ ] For short notes / single sentences: Transformer directly
+- [ ] (Optional) Replace TF-IDF scoring with Transformer encoder embeddings for neural extraction
 
 ### Phase 5 — Evaluation & Report (Week 4)
-- [ ] Run full eval suite: ROUGE, Flesch-Kincaid delta, BERTScore
-- [ ] Error analysis: where does the model fail? (numeric values, rare drugs, negation)
-- [ ] Ablation: with vs without attention, with vs without GloVe, beam vs greedy
+- [ ] Run full eval suite: ROUGE-1/2/L, Flesch-Kincaid delta, BERTScore
+- [ ] Error analysis: where does the model fail? (numbers, rare drug names, negation)
+- [ ] Ablation studies (see Appendix: Baseline Comparisons)
 - [ ] Write report
 
 ---
@@ -876,17 +1100,30 @@ For your report, compare your model against at least two baselines:
 | **Copy baseline** | Output the source sentence unchanged |
 | **Lead-N** | Take the first N sentences of the note |
 | **TF-IDF only** | Extractive summary, no paraphrasing |
-| **Your Seq2Seq (greedy)** | Your model with greedy decoding |
-| **Your Seq2Seq (beam=4)** | Your model with beam search |
+| **Transformer (greedy)** | Your model with greedy decoding |
+| **Transformer (beam=4)** | Your model with beam search |
+| **Ablation: no GloVe** | Random embedding init vs pretrained GloVe |
+| **Ablation: n_layers=1** | Single-layer vs 4-layer encoder/decoder |
+| **Ablation: n_heads=1** | Single-head vs multi-head attention |
+
+The ablations are particularly compelling for an NLP course report — they let you empirically show *what each Transformer component contributes*.
 
 ---
 
 ## Appendix: Tips & Common Pitfalls
 
-1. **Exploding gradients:** Always clip gradients (`clip=1.0`). Medical text has long sequences.
-2. **Out-of-vocabulary drug names:** Use character-level fallback or FastText (handles subwords).
-3. **Repetition in output:** Add a simple repetition penalty in beam search — if a trigram has already appeared, penalize its score.
-4. **Teacher forcing decay:** Start at 0.8, linearly decay to 0.3 by epoch 15. Too much early on → slow learning; too little → train/test mismatch.
-5. **Vocab size:** Aim for ~20–30k words. Larger vocab → sparser gradients for the output projection.
-6. **Batch size:** Use at least 32–64. Smaller batches make the loss very noisy for seq2seq.
-7. **Checkpointing:** Save the best model by validation ROUGE-L, not training loss.
+1. **Gradient instability early in training:** The Noam warm-up is not optional — without it, large gradient updates in the first few hundred steps will destabilize layer norms and lead to NaN loss. Always start with `lr=0` and let the scheduler ramp up.
+
+2. **Padding mask shape bugs:** The most common Transformer implementation error. Encoder self-attention needs `[B, 1, 1, S]`, decoder cross-attention needs `[B, 1, 1, S]`, decoder causal mask needs `[B, 1, T, T]`. Getting these wrong causes silent incorrect attention — add shape assertions during debugging.
+
+3. **Out-of-vocabulary drug names:** GloVe won't cover rare drug names like "remdesivir". Use FastText (`cc.en.300.bin`) instead — it constructs vectors for unseen words from character n-grams.
+
+4. **Repetition in output:** Add a trigram repetition penalty in beam search: if a generated trigram has already appeared in the sequence, set its log-probability to −∞ before the `topk` selection.
+
+5. **Slow beam search:** Transformer beam search reruns the full decoder on the growing prefix at each step — this is O(T²) per beam. For evaluation, use `batch_size=1` and keep `beam_size ≤ 5`. This is expected behaviour, not a bug.
+
+6. **Vocab size vs d_model capacity:** Aim for ~20–30k vocabulary words. The output projection is `d_model × vocab_size` — a 256 × 30k matrix is ~30M parameters, which dominates the model. Tie encoder and decoder embeddings (`decoder.embedding.weight = encoder.embedding.weight`) to halve this and improve generalization.
+
+7. **Embedding weight tying:** If you tie weights, make sure both encoder and decoder use the same `d_model` (no projection mismatch between embedding and model dim).
+
+8. **Checkpointing:** Save the best model by validation ROUGE-L, not training loss. Transformer train loss can plateau while ROUGE continues improving for several epochs.
